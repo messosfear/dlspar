@@ -1,0 +1,70 @@
+name: Download subdirectory
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: GitHub subdirectory URL (format: /tree/branch/path)
+        required: true
+        type: string
+      artifact_name:
+        description: Name for the uploaded artifact
+        required: true
+        default: doed-subd
+        type: string
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Parse URL
+        id: parsed
+        env:
+          INPUT_URL: ${{ inputs.url }}
+        run: |
+          python - <<'PY'
+          import os
+          import re
+          from urllib.parse import urlparse
+
+          url = urlparse(os.environ["INPUT_URL"])
+          parts = url.path.strip("/").split("/")
+
+          if url.hostname != "github.com" or len(parts) < 5 or parts[2] != "tree":
+              raise SystemExit("Expected a URL like https://github.com/OWNER/REPO/tree/BRANCH/PATH")
+
+          owner, repo, _, ref, *path_parts = parts
+          path = "/".join(path_parts)
+
+          # Restrict values written to GitHub Actions outputs.
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+", owner):
+              raise SystemExit("Invalid repository owner")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+              raise SystemExit("Invalid repository name")
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+", ref):
+              raise SystemExit("Branch or tag must not contain slashes")
+          if not path or any(p in ("", ".", "..") for p in path_parts):
+              raise SystemExit("Invalid subdirectory path")
+          if not all(re.fullmatch(r"[A-Za-z0-9_.@+-]+", p) for p in path_parts):
+              raise SystemExit("Invalid characters in subdirectory path")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write(f"repository={owner}/{repo}\n")
+              output.write(f"ref={ref}\n")
+              output.write(f"path={path}\n")
+          PY
+
+      - name: Check out subdirectory
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.parsed.outputs.repository }}
+          ref: ${{ steps.parsed.outputs.ref }}
+          sparse-checkout: ${{ steps.parsed.outputs.path }}
+          sparse-checkout-cone-mode: true
+
+      - name: Upload subdirectory
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact_name }}
+          path: ${{ steps.parsed.outputs.path }}
+          if-no-files-found: error
