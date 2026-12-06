@@ -1,0 +1,146 @@
+name: Download subdirectory and upload as artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: 'GitHub URL of the subdirectory (e.g. https://github.com/owner/repo/tree/main/path/to/dir)'
+        required: true
+        type: string
+      ref:
+        description: 'Override branch/tag/SHA (leave empty to auto-detect from the URL)'
+        required: false
+        type: string
+        default: ''
+      artifact-name:
+        description: 'Name of the uploaded artifact'
+        required: false
+        type: string
+        default: 'subdirectory'
+      token:
+        description: 'Token for private repos (needs contents:read on the source repo)'
+        required: false
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      url:
+        required: true
+        type: string
+      ref:
+        required: false
+        type: string
+        default: ''
+      artifact-name:
+        required: false
+        type: string
+        default: 'subdirectory'
+    secrets:
+      token:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Parse URL and resolve ref
+        id: parse
+        env:
+          INPUT_URL: ${{ inputs.url }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_TOKEN: ${{ inputs.token != '' && inputs.token || secrets.token != '' && secrets.token || github.token }}
+        run: |
+          set -euo pipefail
+
+          url="${INPUT_URL%%\?*}"
+          url="${url%/}"
+          url="${url#https://}"; url="${url#http://}"
+          url="${url#github.com/}"
+          url="${url#www.github.com/}"
+          url="${url%.git}"
+
+          owner="${url%%/*}"
+          rest="${url#*/}"
+          repo="${rest%%/*}"
+          rest="${rest#*/}"
+          rest="${rest#tree/}"; rest="${rest#blob/}"; rest="${rest#refs/heads/}"
+
+          if [ -z "$owner" ] || [ -z "$repo" ] || [ "$owner" = "$url" ]; then
+            echo "::error::Could not parse owner/repo from URL"; exit 1
+          fi
+
+          remote="https://x-access-token:${INPUT_TOKEN}@github.com/${owner}/${repo}.git"
+
+          if [ -n "$INPUT_REF" ]; then
+            ref="$INPUT_REF"; path="$rest"
+          elif [ -z "$rest" ]; then
+            ref="$(git ls-remote --symref "$remote" HEAD | awk '/^ref:/{print $2}' | sed 's|refs/heads/||')"
+            path=""
+          else
+            # Find the longest prefix of the path that is a real ref.
+            IFS='/' read -r -a segs <<< "$rest"
+            ref=""
+            for ((i=${#segs[@]}; i>0; i--)); do
+              cand="$(IFS=/; echo "${segs[*]:0:i}")"
+              if git ls-remote --exit-code "$remote" "refs/heads/$cand" "refs/tags/$cand" >/dev/null 2>&1; then
+                ref="$cand"; break
+              fi
+            done
+            if [ -z "$ref" ]; then
+              echo "::error::No branch or tag in the URL matches a real ref"; exit 1
+            fi
+            path="$(IFS=/; echo "${segs[*]:i}")"
+          fi
+
+          if [ -z "$path" ]; then
+            echo "::error::URL does not point into a subdirectory"; exit 1
+          fi
+
+          echo "owner=$owner"      >> "$GITHUB_OUTPUT"
+          echo "repo=$repo"        >> "$GITHUB_OUTPUT"
+          echo "remote=$remote"    >> "$GITHUB_OUTPUT"
+          echo "ref=$ref"          >> "$GITHUB_OUTPUT"
+          echo "path=$path"        >> "$GITHUB_OUTPUT"
+          echo "Resolved $owner/$repo @ $ref -> $path"
+
+      - name: Sparse checkout of ${{ steps.parse.outputs.path }}
+        env:
+          REMOTE: ${{ steps.parse.outputs.remote }}
+          REF: ${{ steps.parse.outputs.ref }}
+          SUBPATH: ${{ steps.parse.outputs.path }}
+        run: |
+          set -euo pipefail
+          mkdir work && cd work
+          git init -q
+          git remote add origin "$REMOTE"
+          git config core.sparseCheckout true
+          git config core.sparseCheckoutCone false
+          printf '/%s/\n/%s\n' "$SUBPATH" "$SUBPATH" > .git/info/sparse-checkout
+          git fetch --depth 1 --filter=blob:none origin "$REF"
+          git checkout -q FETCH_HEAD
+          test -e "$SUBPATH" || { echo "::error::Path not found at $REF"; exit 1; }
+
+      - name: Collect output
+        env:
+          SUBPATH: ${{ steps.parse.outputs.path }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -d "work/$SUBPATH" ]; then
+            cp -a "work/$SUBPATH/." out/
+          else
+            cp -a "work/$SUBPATH" out/
+          fi
+          rm -rf out/.git
+          echo "Files: $(find out -type f | wc -l)"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact-name }}
+          path: out
+          if-no-files-found: error
+          include-hidden-files: true
