@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       url:
-        description: GitHub subdirectory URL (format: /tree/branch/path)
+        description: GitHub subdirectory URL
         required: true
         type: string
       artifact_name:
